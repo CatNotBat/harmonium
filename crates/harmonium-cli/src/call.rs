@@ -148,6 +148,8 @@ pub struct CallEngine {
     bad_voice: u64,
     /// Samples in one modem frame, from a one-shot probe.
     frame_len: usize,
+    /// The last handshake packet we sent, repeated in otherwise idle frames until the link is up.
+    last_handshake: Option<Vec<u8>>,
 }
 
 impl CallEngine {
@@ -169,7 +171,32 @@ impl CallEngine {
             recv_times: Vec::new(),
             bad_voice: 0,
             frame_len,
+            last_handshake: None,
         }
+    }
+
+    /// Queue wire packets for the modem, remembering the latest handshake packet.
+    fn transmit(&mut self, packets: Vec<Vec<u8>>) {
+        for wire in packets {
+            if is_handshake(&wire) {
+                self.last_handshake = Some(wire.clone());
+            }
+            self.tx.send(&wire);
+        }
+    }
+
+    /// The next modem frame. While the link is down an idle frame would be wasted, so it carries
+    /// the last handshake packet again: WireGuard retries only every 5 s, so one lost frame
+    /// otherwise costs 5 s. The peer drops the copies it does not need (an initiation by its
+    /// timestamp, a response because no handshake is in flight).
+    fn next_frame(&mut self) -> Vec<f32> {
+        if self.tx.pending_bytes() == 0
+            && !self.link.is_up()
+            && let Some(wire) = &self.last_handshake
+        {
+            self.tx.send(wire);
+        }
+        self.tx.next_frame()
     }
 
     /// Advance one 20 ms step.
@@ -183,9 +210,8 @@ impl CallEngine {
         for packet in self.encoder.push_48k(mic) {
             let bytes = packet.to_bytes();
             let sent_before = self.link.stats().sent;
-            for wire in self.link.send(Channel::Voice, &bytes) {
-                self.tx.send(&wire);
-            }
+            let wire = self.link.send(Channel::Voice, &bytes);
+            self.transmit(wire);
             if self.link.stats().sent > sent_before {
                 self.voice_sent += 1;
                 self.send_times.push((packet.seq, self.now));
@@ -195,9 +221,7 @@ impl CallEngine {
         // Modem audio in → packets → WireGuard → replies + decoded voice.
         for packet in self.rx.push(from_discord) {
             let (replies, delivered) = self.link.receive(&packet);
-            for wire in replies {
-                self.tx.send(&wire);
-            }
+            self.transmit(replies);
             for datagram in delivered {
                 if datagram.channel == Channel::Voice {
                     match VoicePacket::from_bytes(&datagram.payload) {
@@ -215,7 +239,8 @@ impl CallEngine {
 
         // Emit the next 960 samples of modem audio (topping up with whole frames).
         while self.out_buf.len() < STEP_SAMPLES {
-            self.out_buf.extend(self.tx.next_frame());
+            let frame = self.next_frame();
+            self.out_buf.extend(frame);
         }
         let to_discord: Vec<f32> = self.out_buf.drain(..STEP_SAMPLES).collect();
 
@@ -235,9 +260,8 @@ impl CallEngine {
 
     /// Advance the WireGuard timers (call every 250 ms of real time).
     pub fn tick(&mut self) {
-        for wire in self.link.tick() {
-            self.tx.send(&wire);
-        }
+        let wire = self.link.tick();
+        self.transmit(wire);
     }
 
     pub fn is_up(&self) -> bool {
@@ -280,6 +304,11 @@ impl CallEngine {
     pub fn pending_bytes(&self) -> usize {
         self.tx.pending_bytes()
     }
+}
+
+/// WireGuard message types 1 (initiation) and 2 (response).
+fn is_handshake(wire: &[u8]) -> bool {
+    matches!(wire.first(), Some(1 | 2))
 }
 
 /// Run a live call. Opened and wired here; only compiles and unit-tests in CI.
@@ -485,6 +514,36 @@ mod tests {
             cfg,
         );
         (a, b)
+    }
+
+    /// The first 2 s of audio are lost both ways, taking the first handshake packets with them.
+    /// The test runs in milliseconds of real time, so WireGuard's own 5 s retry never fires: only
+    /// the repeats in idle frames can bring the link up.
+    #[test]
+    fn handshake_survives_losing_its_first_packets() {
+        let (mut a, mut b) = pair();
+        a.tick();
+        b.tick();
+        let (mut to_a, mut to_b) = (Vec::new(), Vec::new());
+        let step_secs = STEP_SAMPLES as f64 / 48_000.0;
+        let mut up_at = None;
+        for step in 0..(10.0 / step_secs) as usize {
+            let now = step as f64 * step_secs;
+            let mic = [0.0f32; STEP_SAMPLES];
+            let out_a = a.step(&mic, &to_a);
+            let out_b = b.step(&mic, &to_b);
+            (to_a, to_b) = (out_b.to_discord, out_a.to_discord);
+            if now < 2.0 {
+                to_a.fill(0.0);
+                to_b.fill(0.0);
+            }
+            if up_at.is_none() && a.is_up() && b.is_up() {
+                up_at = Some(now);
+            }
+        }
+        let up_at = up_at.expect("link never came up");
+        assert!(up_at < 6.0, "link up only after {up_at:.1} s");
+        assert!(b.voice_delivered() > 0);
     }
 
     /// Drive two engines wired A→B through an identity channel, no devices.

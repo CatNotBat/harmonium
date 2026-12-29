@@ -1,0 +1,17 @@
+# Throwaway measurements. Its own workspace, like fuzz/, because GotaTun's mock clock must never
+# be unified into the real build.
+[package]
+name = "harmonium-lab"
+version = "0.0.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+harmonium-link = { path = "../../crates/harmonium-link" }
+gotatun = { version = "0.10", default-features = false, features = ["ring", "mock_instant"] }
+mock_instant = "0.6"
+rand = "0.9"
+rand_chacha = "0.9"
