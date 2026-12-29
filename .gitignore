@@ -6,3 +6,4 @@
 
 # nested throwaway workspace build output
 /tools/lab/target
+/dist/
