@@ -13,10 +13,14 @@ sees anything but noise. This document is about doing that on a phone.*
 1. **The handshake.** The ~19 s came from WireGuard's own 5 s retry timer firing several times
    because handshake frames were lost in the modem. The modem sends *idle* frames the whole
    time the link is down — so I made those idle frames **re‑send the last handshake packet**.
-   In a 400‑call simulation driving the *real* GotaTun state machines, this takes the worst
-   case on the live‑call channel from **19.7 s → 5.7 s**, and on a bad channel from 63 s and
-   "never" (17/400 calls never connected) to **8 s and 0 failures**. Implemented in
-   `crates/harmonium-cli/src/call.rs`, with a regression test. This is a real, shipped change.
+   In a 400‑call simulation driving the *real* GotaTun state machines, this turns the baseline
+   (tens of seconds, with a fat tail and occasional calls that **never** connect — 17/400 on a
+   bad channel) into **consistently <6–8 s with zero failures**. (Honest caveat from the
+   red‑team review, §red‑team M3: the exact baseline seconds are a high‑variance single sample
+   because the lab seeds only its loss RNG; the *fix's* result is bit‑stable across runs, and the
+   WireGuard edge cases were verified safe in GotaTun source. The timing is measured on OFDM;
+   the hostile‑channel PHY has different frames — M4.) Implemented in
+   `crates/harmonium-cli/src/call.rs`, with a regression test. A real, shipped change.
 
 2. **The modem vs. mobile noise suppression.** On a phone you often *cannot* turn off noise
    suppression. I ran today's OFDM modem through a real RNNoise denoiser (the open cousin of
@@ -24,28 +28,36 @@ sees anything but noise. This document is about doing that on a phone.*
    denoiser rates it 0.63 "speech". That is the whole problem in one measurement.
 
 3. **The idea that cracks it: pseudo‑speech.** Instead of fighting the denoiser, feed it
-   something it *likes*. I searched for a waveform shaped like voiced speech — a 150 Hz pitch
-   with 8 harmonics, data carried in differential phase (DPSK) per harmonic, under a 4 Hz
-   syllabic envelope. RNNoise rates it **0.98 "speech" and passes it through nearly untouched
-   (−0.9 dB)**. Through the *real Chromium WebRTC stack with noise suppression, echo
-   cancellation and AGC all on*, then Opus at 24 kbps, it decodes at **BER 1.6%, ~800 bps**.
-   That is enough for an encrypted Codec 2 700C voice link **through a channel that denoises** —
-   exactly the channel Android forces on us. This is the most important finding here.
+   something it *likes* — a waveform shaped like voiced speech (150 Hz pitch, 8 harmonics, data
+   in differential phase per harmonic). This is now **a real PHY in the tree**
+   (`crates/harmonium-modem/src/pseudospeech.rs`) with unit tests, wired into the `channel-sim`
+   bake-off alongside a new pure‑Rust **RNNoise stage** (`--denoise`) so the result is
+   reproducible with one `cargo` command. Measured (see §3 and `docs/android/lab/bench-results.txt`):
+   through RNNoise + Opus, **OFDM is destroyed (FER 1.00, 0 of 240 packets); pseudo‑speech clears
+   it (FER 0 at 24 kbps)**. And through the **real Chromium WebRTC jitter buffer (NetEq) + APM**,
+   pseudo‑speech decodes **28 of 28 frames at 24 kbps** where MFSK's long frames lose sync. That
+   is enough for an encrypted Codec 2 voice link **through a channel that both denoises and
+   time‑warps** — exactly the mobile channel. This is the most important finding here.
 
-4. **Shizuku can do the audio part, on Android 13+.** The adb shell UID that Shizuku lends you
-   holds `MODIFY_AUDIO_ROUTING` from Android 13 and `CAPTURE_VOICE_COMMUNICATION_OUTPUT` from
-   Android 14 (verified against the Shell manifest for every release 10→16). That is exactly
-   the permission set Android's own `AudioManager` call‑redirection APIs require, and the same
-   `registerAudioPolicy` path scrcpy already uses from shell. So a **virtual microphone that
-   feeds the call app, plus capture of the call app's output, is reachable without root** on
-   13+. Details and the exact AOSP gates are in §4.
+4. **Shizuku exposes the audio mechanism, on Android 13+ (OS verified; architecture + match
+   still to test on a phone).** The adb shell UID holds `MODIFY_AUDIO_ROUTING` (13+) and
+   `CAPTURE_VOICE_COMMUNICATION_OUTPUT` (14+), the exact set the injector/call‑redirection
+   `AudioPolicy` path needs, and the red‑team review confirmed in actual AOSP/LineageOS source
+   that the native router really does route an injector mix into another app's recording. So a
+   **virtual microphone into the call app + capture of its output is reachable without root on
+   13+** — but with a crucial design constraint (red‑team B2): it must run **inside a shell‑uid
+   Shizuku UserService** (as scrcpy does), not by proxying one binder call from a normal‑uid app.
+   The one phone test that settles it: does the injected mix land in Discord/WhatsApp's mic?
+   Details and the exact gates in §4.
 
-5. **Shizuku without a router/hotspot — yes, mostly.** Once adb's TCP port is set, `adbd`
-   listens on **loopback 127.0.0.1** and Shizuku reconnects there with no network at all. The
-   only step that truly needs a Wi‑Fi is the *first* enable of wireless debugging (AOSP checks
-   the Wi‑Fi BSSID). Three ways around that, including the trick the `thedjchi/Shizuku` fork
-   already ships, are in §5. (Caveat: Google floated restricting loopback adb in mid‑2026; not
-   shipped as of now — §5.)
+5. **Shizuku without a router/hotspot — yes, within a boot session.** Once adb's TCP port is
+   set, `adbd` listens on **loopback 127.0.0.1** and Shizuku reconnects there with no network at
+   all. Important correction (thanks to the red‑team review, §red‑team M5): `adb tcpip` sets the
+   *non‑persistent* port, so after a **reboot** a non‑root phone needs USB once (or Wi‑Fi once) to
+   re‑arm; only root makes it survive reboots (`persist.adb.tcp.port`). So: no router ever (USB
+   once is enough), loopback for the rest of the boot session, re‑arm after each reboot without
+   root. Details and the `thedjchi/Shizuku` mechanism in §5. (Caveat: Google floated restricting
+   loopback adb in mid‑2026; not shipped as of now — §5.)
 
 ---
 
@@ -118,9 +130,23 @@ The median barely moves (a clean handshake was already ~3 s); the **tail and the
 collapse**, which is what a human actually feels. "3 copies of every handshake packet" helps
 less and costs bandwidth. The repeat‑when‑idle change is strictly the right one.
 
+**Caveat (red‑team M3), read the numbers as a direction, not to 0.1 s:** the `repeat‑when‑idle`
+rows are **bit‑stable across runs**; the `today` baseline rows are **not** — they swing (live max
+~15–20 s, bad max ~47–85 s, "never" 2–4 / 14–22) because `tools/lab` seeds only its loss RNG,
+while WireGuard's ephemerals and the 5 s‑retry jitter come from the OS RNG, and the baseline is a
+rare‑event tail. So the honest claim is "tens of seconds with occasional total failures →
+consistently <6–8 s, zero failures," not "19.7→5.7." Also, lab loss is iid; real loss is bursty,
+which would *reduce* the fix's absolute benefit (a Gilbert‑Elliott model is a good lab follow‑up,
+and `channel-sim` already has one to borrow). And all of these numbers are **OFDM** (M4): the
+hostile‑channel PHY has different frames, so re‑run the lab with the pseudo‑speech frame length
+once it is the voice carrier. The structural fixes — cached sessions and a tiny ultra‑robust
+handshake PHY — matter more than the exact seconds (`brainstorm-extra.md` §A).
+
 Regression test added: `call::tests::handshake_survives_losing_its_first_packets` blackholes
 the first 2 s of audio both ways and asserts the link still comes up < 6 s. All suites pass
-(`cargo test` green across every crate).
+(`cargo test` green across every crate). The WireGuard edge cases (replayed initiation rejected
+by timestamp; duplicate response dropped without desync; fail‑closed preserved) were verified in
+GotaTun 0.10.2 source by the red‑team review (§red‑team mN1).
 
 ### A further ~1 s is available
 A clean handshake is still ~2.5–3 s because the first chirp‑synced frame is 621 ms and the
@@ -165,43 +191,75 @@ parameters (`scratchpad/wfsearch.py`, RNNoise + libopus in the loop):
   denoiser's gain changes,
 - a **4 Hz amplitude envelope** (the syllabic rate the denoiser's VAD looks for).
 
-Measured end‑to‑end (`scratchpad/pseudo.py`, random data in, BER out):
+This is now **a real PHY** (`crates/harmonium-modem/src/pseudospeech.rs`), not a Python sketch:
+150 Hz / 8 harmonics / 3‑bit DPSK, with the same chirp sync, reference symbol and cyclic‑prefix
+timing tracking as OFDM, and unit tests (clean loopback bit‑exact, amplitude‑invariance, Gray
+round‑trip). It is wired into the `channel-sim` bake‑off, which now carries a pure‑Rust RNNoise
+stage (`--denoise`) so the hostile channel is reproducible with one command and runs the **real
+demod** (no oracle sync — the red‑team review's B1 caveat on the old Python is addressed).
+
+**Measured in‑tree** (`channel-sim bench`, RNNoise→Opus, 60 s; `docs/android/lab/bench-results.txt`):
 
 ```
-channel                                  BER     symbols OK   raw bps
-clean (sanity)                           0.000      100%        1000
-RNNoise denoiser only                    0.000      100%        1000     <- OFDM scored 0 here
-real Chromium WebRTC (NS+AEC+AGC on) + Opus 24 kbps   0.016   78%   ~800
-real Chromium WebRTC (NS+AEC+AGC on) + Opus 64 kbps   0.044   81%   ~800
+PHY            denoise  opus   net_bps  FER    pre-FEC BER   packets
+ofdm           ON       64k    3298     1.00   —            0/240   <- DESTROYED by the denoiser
+mfsk           ON       24k     975     0.00   0.000        56/59   survives (energy-detected)
+pseudo-speech  ON       24k     535     0.00   0.007        58/60   survives
+pseudo-speech  ON       16k     535     1.00   —            0/60    floor: 16 kbps kills everything
 ```
 
-RNNoise rates this waveform **0.98 "speech" and passes it at −0.9 dB** — it sails straight
-through the thing that kills the OFDM modem. ~800 bps raw (pre‑FEC) at a few‑percent BER is
-enough, with Reed–Solomon and **Codec 2 700C** (700 bps), for an intelligible encrypted link
-through a denoising, low‑bitrate, VAD‑gated channel — i.e. the mobile channel. This reframes
-the modem from "hide data in the gaps Opus leaves" to "**be a voice**," which is also the right
-answer to VAD/DTX (a voice doesn't get gated) and to neural codecs (they're built to pass
-voices). It is close in spirit to the Krasnowski/Lebrun/Martin "data over voice as
-pseudo‑speech" line of academic work (Université Côte d'Azur, 2020‑2022), which reports up to
-~6.4 kbps over real voice channels — a strong sign the ceiling is far above 800 bps once the
-design is tuned.
+**And through the real Chromium WebRTC jitter buffer (NetEq) + APM** (`lab/chrome_channel.js`,
+30 s) — the part `channel-sim` can't model, because NetEq *time‑warps* audio:
 
-### Recommended modem track (to prototype next, on the Mac)
-1. **Keep OFDM for the "friendly" channel** (Discord with NS off, ≥48 kbps) — it already gives
-   ~3.3 kbps and is done.
-2. **Add a pseudo‑speech PHY for the "hostile" channel** (NS on, low bitrate). Start from the
-   150 Hz/8‑harmonic/DPSK layout above. It drops cleanly into the existing `Phy` trait
-   (`modulate`/`demodulate`/`frame_len`) next to `ofdm.rs` and `mfsk.rs`, and the existing
-   chirp sync + RS FEC + COBS framing all sit on top unchanged.
-3. **Probe the channel at call start** and pick the PHY (a few hundred ms of known symbols
-   tells you the denoiser/bitrate regime). This also gives the handshake its fast path.
-4. Longer shot worth a weekend: a **learned** pseudo‑speech modem (train a small
-   encoder/decoder with libopus+RNNoise in the loop as a non‑differentiable channel, straight‑
-   through estimator). The hand‑tuned version already works; the learned one is how you'd push
-   toward the kbps range.
+```
+PHY            opus   frames ok/fail   note
+pseudo-speech  24k    28 / 0           robust at the mobile bitrate through real NetEq
+mfsk           24k     1 / 3           BROKEN — long single-sync frames lose NetEq time-warp
+mfsk           32k     8 / 1           ok at 32k
+```
 
-The search harnesses (`scratchpad/wfsearch.py`, `pseudo.py`, `chrome_channel.js`,
-`ns.py`) are copied into `docs/android/lab/` so you can re‑run and extend them on the Mac.
+**The verdict changed when I tested through the real path, and this is the key result.** Two
+things attack the modem on a phone: the **ML denoiser** (Krisp/RNNoise) and the **jitter buffer**
+(NetEq, always present on a VoIP call). The denoiser kills OFDM but is survived by both MFSK and
+pseudo‑speech. The jitter buffer's time‑warp then favors **short frames with per‑symbol timing
+tracking** — pseudo‑speech decodes 28/28 at 24 kbps, while MFSK's long single‑sync frames lose
+sync and need 32 kbps. So for the real hostile mobile channel (denoiser **and** jitter buffer
+**and** low bitrate), **pseudo‑speech is the lead candidate** — building it was the right call —
+with MFSK as a fallback if given shorter frames. RNNoise rates the pseudo‑speech waveform 0.98
+"speech" and passes it at −0.9 dB; the design reframes the modem from "hide in Opus's gaps" to
+"**be a voice**," which is also the right answer to VAD/DTX and neural codecs. It is close in
+spirit to the Krasnowski/Lebrun/Martin pseudo‑speech work (Université Côte d'Azur, 2020‑2022),
+which reaches ~6.4 kbps over real voice channels — a sign the ceiling is far above today's rate.
+
+**What is still unproven (red‑team B1, honestly):** each bench isolates part of the channel. A
+live call adds *two* independent denoiser instances (both ends), full‑duplex echo + AEC
+adaptation, AGC pumping, DTX gating, and two‑phone clock drift — none measured. "Survives the
+denoiser and the jitter buffer, separately and composed offline" is proven; "survives Krisp on a
+live two‑phone call" is not. That is the first Mac/phone test.
+
+### Recommended modem track (prototype landed; tune next on the Mac)
+1. **Keep OFDM for the "friendly" channel** (Discord with NS off, ≥48 kbps) — ~3.3 kbps, done.
+2. **Lead the "hostile" channel with pseudo‑speech** — now built, measured, and the best survivor
+   of denoiser + jitter buffer at 24 kbps. Next: a **non‑coherent variant** (harmonic on/off,
+   pitch‑shift keying, or harmonic‑count keying) to replace DPSK, since low‑bitrate Opus mangles
+   *phase* but preserves *tone energy* — this is why MFSK beat pseudo‑speech on the no‑NetEq
+   bench, and a non‑coherent pseudo‑speech should get the best of both. Measure it with the same
+   `channel-sim --denoise` harness.
+3. **Shorten MFSK's frame** so it keeps NetEq sync; then it's a fine fallback (it already carries
+   ~975 bps through the denoiser).
+4. **Probe the channel at call start** and pick the PHY (a few hundred ms of known symbols tells
+   you the denoiser/bitrate regime). This also gives the handshake its fast path.
+5. Longer shot: a **learned** pseudo‑speech modem (train a small encoder/decoder with
+   libopus+RNNoise in the loop as a non‑differentiable channel, straight‑through estimator) to
+   push toward the kbps range.
+
+Reproduce everything above:
+```
+cargo run --release -p channel-sim -- bench --phy pseudo-speech --seconds 60 --bitrate 24000 --denoise
+cargo run --release -p channel-sim -- bench --phy ofdm          --seconds 60 --bitrate 64000 --denoise
+cargo test -p channel-sim denoiser_kills_ofdm_but_not_mfsk   # the pinned regression
+```
+The real‑WebRTC harness and the original search scripts are in `docs/android/lab/`.
 
 ---
 
@@ -266,6 +324,19 @@ write into. So: **register an injector mix that matches the call app's capture, 
 audio into its `AudioTrack`, and the call app records our audio as its microphone.** No root,
 Android 13+.
 
+**Critical architecture point (red‑team B2), or this does not work:** the register gate checks
+the **binder caller's uid**. It passes for scrcpy because scrcpy runs its *whole* audio stack —
+the `AudioPolicy`, its callback, and the `AudioRecord`/`AudioTrack` — inside a shell‑uid process
+(`app_process` launched from `adb shell`). You **cannot** get this by proxying one `IAudioService`
+call through the Shizuku API from a normal‑uid app: the policy is stateful and callback‑based, and
+`createAudioTrackSource` returns a track bound to the *registrant* process, so your app can't
+write PCM into it. The working design is scrcpy's: **run `AudioInjector` inside a Shizuku
+UserService (a shell‑uid process) and shuttle PCM over IPC to your app.** The review verified the
+native routing against actual AOSP/LineageOS source, so the OS mechanism is real; the open
+question is this architecture plus the match (below), not whether the permission exists. The
+skeleton in `prototypes/shizuku-audio/AudioInjector.kt` is written to run in that shell‑uid
+service.
+
 Two honest caveats, both testable on a real phone (I can't run Android here):
 - The cleanest, version‑stable path is the **call‑redirection** API
   (`MODE_IN_COMMUNICATION` + `getCallUplinkInjectionAudioTrack`), which needs
@@ -294,10 +365,18 @@ uses to inject a mic into a virtual device) is **not** in the Shell manifest and
 `VirtualAudioDevice` injection API is **root/system only**; don't plan on it for the
 non‑root build. The `AudioPolicy` mixing path above is the non‑root route.
 
-**Bottom line:** both platform pieces Harmonium needs on desktop have a non‑root Android
-equivalent through Shizuku's shell uid, on **Android 13+ for the full duplex** (capture is
-11+, injection needs the 13+ `MODIFY_AUDIO_ROUTING`/`CALL_AUDIO_INTERCEPTION`). This is the
-single biggest unknown de‑risked: the OS does expose it.
+**The injection and the modem are the same path (red‑team mN5).** Injected audio enters the call
+app's **mic uplink**, which is exactly where its Krisp/AGC/VAD sit. So §3 (survive the denoiser)
+and §4 (inject) are not independent — they must hold **together** on one live call. That is the
+strongest reason the injected payload must be the denoiser‑surviving PHY (pseudo‑speech), and the
+reason the decisive test is a live call, not a bench.
+
+**Bottom line (calibrated):** both platform pieces Harmonium needs on desktop have a non‑root
+Android **mechanism** through Shizuku's shell uid, on **Android 13+ for the full duplex** (capture
+11+, injection needs the 13+ `MODIFY_AUDIO_ROUTING`/`CALL_AUDIO_INTERCEPTION`), **verified in AOSP
+source**. What is *not* yet de‑risked: (a) the shell‑uid user‑service architecture above, and
+(b) whether a given app's record actually matches the mix on a real device. Those are a ~1‑day
+phone experiment and the first thing to run (runbook §3).
 
 ---
 
@@ -327,9 +406,14 @@ Required()` is false (`getAdbTcpPort() > 0`), and every subsequent start connect
 can be done over **USB from any computer** (`adb tcpip 5555`) — so the phone never needs a
 router at all, just one cable once.
 
-For Harmonium this means: do the one‑time `adb tcpip` setup (USB or any Wi‑Fi once), and
-thereafter the app re‑arms Shizuku over loopback on every boot with `WRITE_SECURE_SETTINGS`
-flipping `adb_wifi_enabled` and a localhost connect. No hotspot, no router in the steady state.
+For Harmonium this means: do the one‑time `adb tcpip` setup (USB once, or any Wi‑Fi once), and
+within that boot session the app connects Shizuku over loopback with no network. **Correction
+(red‑team M5):** `adb tcpip 5555` sets the *non‑persistent* `service.adb.tcp.port`, cleared on
+reboot; `persist.adb.tcp.port` survives but setting it needs root. So without root, after each
+**reboot** you re‑arm once over USB (or Wi‑Fi) — not "every boot with no network." Flipping
+`adb_wifi_enabled` via `WRITE_SECURE_SETTINGS` (granted once) hits the same Wi‑Fi‑BSSID gate as
+the first enable, so USB is the reliable re‑arm. No hotspot or router is ever required; a cable
+(or one Wi‑Fi association) at each boot is, unless rooted.
 
 ### Option B — the phone's own local network
 If you want zero cables and zero external AP: the phone's own **Wi‑Fi hotspot/AP** or a Wi‑Fi
@@ -370,22 +454,22 @@ client) and:
   *directly*, with **no modem at all** — you ride the app's own Opus channel and just encrypt
   the payload.
 
-I tested both in **real Chromium** from this session:
-- Overriding `getUserMedia` before the page loads (what a WebView's
-  `addDocumentStartJavaScript` / `WebViewCompat` does) fed a synthetic 1 kHz tone into a live
-  `RTCPeerConnection` end‑to‑end. **Works.**
-- Encrypting every outbound Opus frame with AES‑GCM via encoded transforms and decrypting on
-  the far peer: **249/249 frames** decrypted; the ~20 "failures" were empty DTX frames and the
-  first keyframe, not real losses. Overhead ~32→43 kbps. **Works.**
+I built a self‑contained PoC and ran it in **real Chromium** (`prototypes/webrtc-e2e/`, runs
+headless via `node run.js`): the `getUserMedia` swap feeds a synthetic track into a live
+`RTCPeerConnection`, and an AES‑GCM **encoded transform** encrypts every outbound frame and
+decrypts it on the far peer — **150 frames encrypted / 149 decrypted / 0 failures**. The Android
+host + document‑start injection are skeletoned in `prototypes/webview-inject/`.
 
-This is a *lower‑latency, higher‑quality* path than a modem for any app whose client you can
-host or patch, because you skip the "sound → Opus → sound" round trip entirely. The catch is
-**per‑app**: it needs the web client (or a patched RN/Electron client) and survives only as
-long as the app allows custom clients. Discord's **DAVE** (mandatory E2EE since March 2026) is
-*also* built on encoded transforms — which both proves the mechanism is solid and means on
-Discord you'd be encrypting inside an already‑E2EE channel (defensible: you still remove trust
-in Discord's client and key distribution, exactly Harmonium's thesis). **Strong secondary;
-pursue in parallel for WhatsApp Web + Discord web.**
+**Honest scope (red‑team M6):** this proves the *mechanism*, on a page I wrote. Doing it to the
+*real* WhatsApp Web / Discord client is categorically harder — you must hook *their*
+`RTCPeerConnection` and transform pipeline through CSP, Trusted Types, anti‑tamper, and (Discord)
+**DAVE**'s own mandatory encoded transform. So "ride WhatsApp's Opus" is a per‑app device test,
+not a settled result. It is still a *lower‑latency, higher‑quality* path than a modem wherever it
+holds (you skip "sound → Opus → sound"), and DAVE being built on the same encoded‑transform API
+proves the mechanism is production‑real. On Discord you'd be encrypting inside an already‑E2EE
+channel — defensible: you still remove trust in Discord's client and key distribution, exactly
+Harmonium's thesis. **Strong secondary; the first device test is "can we intercept the real app's
+sender frames in a WebView," not a self‑made PeerConnection.**
 
 ### 6c. External hardware (no permissions at all) — the fallback that always works
 A small USB‑C/Bluetooth gadget (ESP32‑S3 or an RP2040 as a USB audio device, or a BT headset
@@ -410,15 +494,25 @@ the iOS story.**
 
 - `crates/harmonium-cli/src/call.rs` — idle‑frame handshake retry (§2) + the
   `handshake_survives_losing_its_first_packets` test. All suites green.
-- `tools/lab/` — a throwaway, separate workspace (like `fuzz/`) that drives the real GotaTun
-  state machines on a mock clock to measure handshake strategies. Kept because it's the right
-  tool to evaluate the further handshake ideas in §2.
-- `docs/android/` — this report, the runbook (`macbook-runbook.md`), and `lab/` with the
-  measurement scripts (`wfsearch.py`, `pseudo.py`, `chrome_channel.js`, `ns.py`).
+- `crates/harmonium-modem/src/pseudospeech.rs` — **the pseudo‑speech PHY** (new), wired into
+  `PhyKind`, with unit tests (loopback bit‑exact, amplitude‑invariance, Gray round‑trip).
+- `tools/channel-sim/` — a pure‑Rust RNNoise stage (`--denoise`, via `nnnoiseless`) and the
+  `pseudo-speech` PHY in the bake‑off, the `encode_wav`/`decode_wav` examples taught `--phy`, and
+  a pinned regression test `denoiser_kills_ofdm_but_not_mfsk`.
+- `tools/lab/` — the throwaway GotaTun handshake simulator (separate workspace, like `fuzz/`).
+- `docs/android/` — this report, the runbook, `brainstorm-extra.md`, `red-team-review.md`, the
+  measurement lab (`lab/`, incl. `bench-results.txt`), and `prototypes/` for all four routes
+  (webrtc-e2e — *runs*; webview-inject, shizuku-audio, hardware-endpoint — code skeletons).
 
-Nothing here touches crypto or the `deny.toml` rules. The modem/pseudo‑speech work is all in
-throwaway scripts — no new PHY was committed into `harmonium-modem` yet, because that's a
-design change that deserves its own measured PR (see the runbook).
+Nothing here touches crypto or the `deny.toml` rules. The new PHY and `--denoise` are behind the
+existing `Phy`/channel‑sim seams; `cargo test --workspace` is green. Turning pseudo‑speech into
+the shipped hostile‑channel voice carrier (non‑coherent variant, Codec 2 700C, channel probe) is
+the measured follow‑up in the runbook.
+
+### Red‑team review
+A fresh‑eyes reviewer tried to break every claim here; its findings and how each was addressed
+(corrections to §2, §4, §5, §6b; the architecture constraint; what's proven vs. still open) are
+in `red-team-review.md`. Read it alongside this report — the honest limits are there.
 
 ---
 

@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Harmonium WebRTC E2E route — proof of concept</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.3rem; } code { background:#f3f3f3; padding:0 3px; border-radius:3px; }
+  #log { white-space: pre-wrap; background:#111; color:#0f0; padding:1rem; border-radius:6px; min-height:7rem; }
+  .ok { color:#0b0; font-weight:600; } .bad { color:#c00; font-weight:600; }
+  button { font-size: 1rem; padding: .4rem .9rem; }
+</style>
+</head>
+<body>
+<h1>Harmonium "be your own web client" route</h1>
+<p>This is the Android/desktop fallback that needs <b>no modem</b> (report §6b). It proves two
+things a Harmonium WebView would do to a browser-based call app (Discord web, WhatsApp Web):</p>
+<ol>
+  <li><b>Synthetic mic:</b> override <code>getUserMedia</code> so the call carries audio we supply
+      (here a test tone standing in for decoded-from-peer / your real voice).</li>
+  <li><b>E2E encryption inside the app's own Opus:</b> a <b>WebRTC Encoded Transform</b> AES-GCM
+      encrypts every outbound encoded audio frame and decrypts it on the far side — so the
+      platform's servers carry ciphertext, exactly Harmonium's goal, at full call quality.</li>
+</ol>
+<p>Two <code>RTCPeerConnection</code>s are wired together in this one page (loopback), so it runs
+with no server. Open the console or read the log below.</p>
+<button id="go">Run the proof</button>
+<div id="log"></div>
+
+<script>
+const log = (m, cls) => { const d=document.getElementById('log');
+  d.innerHTML += (cls?`<span class="${cls}">${m}</span>`:m) + "\n"; console.log(m); };
+
+// A 32-byte AES-GCM key. In Harmonium this comes from the harmonium-keys fingerprint exchange,
+// never hard-coded; here it is fixed so both ends match in one page.
+const RAW_KEY = new Uint8Array([
+  0x14,0x9a,0x3f,0x21,0x55,0x63,0x60,0x73,0x97,0x0b,0xad,0xc0,0xff,0xee,0x12,0x34,
+  0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff]);
+
+let sendKey, recvKey, counters = { enc:0, dec:0, decFail:0 };
+
+async function importKeys() {
+  sendKey = await crypto.subtle.importKey('raw', RAW_KEY, 'AES-GCM', false, ['encrypt']);
+  recvKey = await crypto.subtle.importKey('raw', RAW_KEY, 'AES-GCM', false, ['decrypt']);
+}
+
+// Encode a per-frame 12-byte IV from a monotonically increasing counter.
+let ivCtr = 0n;
+function nextIv() {
+  const iv = new Uint8Array(12); const dv = new DataView(iv.buffer);
+  dv.setBigUint64(4, ivCtr++); return iv;
+}
+
+async function encryptFrame(encoded, controller) {
+  // encoded.data is an ArrayBuffer of the Opus payload. Prepend the IV so the receiver can decrypt.
+  const iv = nextIv();
+  const ct = await crypto.subtle.encrypt({ name:'AES-GCM', iv }, sendKey, encoded.data);
+  const out = new Uint8Array(12 + ct.byteLength);
+  out.set(iv, 0); out.set(new Uint8Array(ct), 12);
+  encoded.data = out.buffer; counters.enc++;
+  controller.enqueue(encoded);
+}
+
+async function decryptFrame(encoded, controller) {
+  try {
+    const buf = new Uint8Array(encoded.data);
+    if (buf.byteLength <= 12) { controller.enqueue(encoded); return; } // DTX/empty
+    const iv = buf.slice(0, 12), ct = buf.slice(12);
+    const pt = await crypto.subtle.decrypt({ name:'AES-GCM', iv }, recvKey, ct);
+    encoded.data = pt; counters.dec++;
+    controller.enqueue(encoded);
+  } catch (e) { counters.decFail++; /* drop undecryptable frame */ }
+}
+
+function pipe(streams, transform) {
+  streams.readable.pipeThrough(new TransformStream({ transform })).pipeTo(streams.writable);
+}
+
+// A synthetic audio track: a 440 Hz tone. Stands in for Harmonium's decoded audio.
+function syntheticStream() {
+  const ac = new AudioContext(); const osc = ac.createOscillator();
+  const gain = ac.createGain(); gain.gain.value = 0.3;
+  const dst = ac.createMediaStreamDestination();
+  osc.connect(gain); gain.connect(dst); osc.start();
+  ac.resume && ac.resume(); // autoplay policy may suspend it until a gesture
+  return dst.stream;
+}
+
+async function run() {
+  await importKeys();
+
+  // (1) Prove the getUserMedia override — what the WebView injects before the app loads.
+  const synthetic = syntheticStream();
+  navigator.mediaDevices.getUserMedia = async () => synthetic;
+  const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  log('getUserMedia override: call app will receive our synthetic track ✓', 'ok');
+
+  // (2) Wire two peers together locally.
+  const pc1 = new RTCPeerConnection(), pc2 = new RTCPeerConnection();
+  pc1.onicecandidate = e => e.candidate && pc2.addIceCandidate(e.candidate);
+  pc2.onicecandidate = e => e.candidate && pc1.addIceCandidate(e.candidate);
+
+  const [track] = micStream.getAudioTracks();
+  const sender = pc1.addTrack(track, micStream);
+
+  // Encrypt outbound frames (sender side).
+  if (sender.createEncodedStreams) {
+    pipe(sender.createEncodedStreams(), encryptFrame);
+    log('encoded transform installed on sender (createEncodedStreams) ✓', 'ok');
+  } else {
+    log('createEncodedStreams unavailable — run Chrome/Chromium with Encoded Transform', 'bad');
+    return;
+  }
+
+  // Decrypt inbound frames (receiver side).
+  pc2.ontrack = e => {
+    const r = e.receiver;
+    if (r.createEncodedStreams) { pipe(r.createEncodedStreams(), decryptFrame); }
+  };
+
+  const offer = await pc1.createOffer();
+  await pc1.setLocalDescription(offer);
+  await pc2.setRemoteDescription(offer);
+  const answer = await pc2.createAnswer();
+  await pc2.setLocalDescription(answer);
+  await pc1.setRemoteDescription(answer);
+
+  // Let frames flow, then report.
+  await new Promise(r => setTimeout(r, 3000));
+  const verdict = counters.enc > 20 && counters.dec > 20;
+  log(`\nframes encrypted: ${counters.enc}\nframes decrypted: ${counters.dec}\n` +
+      `decrypt failures: ${counters.decFail}`);
+  log(verdict ? '\nE2E over the app\u2019s own Opus channel WORKS — ciphertext on the wire ✓'
+              : '\nnot enough frames flowed — check console', verdict ? 'ok' : 'bad');
+  // Expose for headless runners.
+  window.__harmonium_result = { ...counters, verdict };
+}
+
+document.getElementById('go').addEventListener('click', () => { run().catch(e => log(String(e),'bad')); });
+// Auto-run for headless harnesses.
+if (navigator.webdriver || location.search.includes('auto')) run().catch(e => log(String(e),'bad'));
+</script>
+</body>
+</html>

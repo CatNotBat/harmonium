@@ -185,10 +185,13 @@ impl CallEngine {
         }
     }
 
-    /// The next modem frame. While the link is down an idle frame would be wasted, so it carries
-    /// the last handshake packet again: WireGuard retries only every 5 s, so one lost frame
-    /// otherwise costs 5 s. The peer drops the copies it does not need (an initiation by its
-    /// timestamp, a response because no handshake is in flight).
+    /// The next modem frame. When no payload is queued and the link is not up, an idle frame
+    /// would be wasted, so it carries the last handshake packet again: WireGuard retries only
+    /// every 5 s, so one lost frame otherwise costs 5 s. `!is_up()` is true both before the first
+    /// handshake completes and during the periodic rekey window (every ~120 s) on a healthy call;
+    /// resending is safe in both — the peer drops the copies it does not need (an initiation by
+    /// its timestamp, a response because no handshake is in flight), and during rekey the resent
+    /// packet is usually the fresh rekey initiation, which only helps.
     fn next_frame(&mut self) -> Vec<f32> {
         if self.tx.pending_bytes() == 0
             && !self.link.is_up()

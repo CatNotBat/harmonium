@@ -55,6 +55,9 @@ pub struct ChannelConfig {
     pub noise_db: Option<f64>,
     /// Linear gain applied before encode (Discord volume); output clamped to [-1, 1].
     pub gain: f32,
+    /// Run an RNNoise ML denoiser before Opus encode, modelling Krisp/mobile noise
+    /// suppression you cannot turn off. This is the stage that destroys the OFDM PHY.
+    pub denoise: bool,
 }
 
 impl Default for ChannelConfig {
@@ -67,6 +70,7 @@ impl Default for ChannelConfig {
             seed: 1,
             noise_db: None,
             gain: 1.0,
+            denoise: false,
         }
     }
 }
@@ -152,6 +156,7 @@ pub struct Channel {
     noise_rng: ChaCha8Rng,
     gain: f32,
     buf: Vec<f32>,
+    denoise: Option<Box<nnnoiseless::DenoiseState<'static>>>,
     stats: ChannelStats,
 }
 
@@ -173,6 +178,7 @@ impl Channel {
             noise_rng: ChaCha8Rng::seed_from_u64(cfg.seed.wrapping_add(0x9E37_79B9_7F4A_7C15)),
             gain: cfg.gain,
             buf: Vec::new(),
+            denoise: cfg.denoise.then(nnnoiseless::DenoiseState::new),
             stats: ChannelStats::default(),
         })
     }
@@ -190,6 +196,10 @@ impl Channel {
         let mut decoded = vec![0.0f32; FRAME];
 
         for _ in 0..n_frames {
+            // ML noise suppression (Krisp/RNNoise) runs on the capture side, before Opus.
+            if self.denoise.is_some() {
+                self.denoise_frame();
+            }
             let n = self
                 .enc
                 .encode_float(&self.buf[..FRAME], &mut packet)
@@ -223,6 +233,25 @@ impl Channel {
         self.stats
     }
 
+    /// Run the next 960-sample buffer head through RNNoise in place, as two 480-sample
+    /// frames. RNNoise works in i16 scale, so scale in and out of [-1, 1].
+    fn denoise_frame(&mut self) {
+        const N: usize = nnnoiseless::DenoiseState::FRAME_SIZE; // 480
+        let den = self.denoise.as_mut().expect("denoise enabled");
+        let mut inp = [0.0f32; N];
+        let mut outp = [0.0f32; N];
+        for half in 0..FRAME / N {
+            let base = half * N;
+            for i in 0..N {
+                inp[i] = self.buf[base + i] * 32768.0;
+            }
+            den.process_frame(&mut outp, &inp);
+            for i in 0..N {
+                self.buf[base + i] = outp[i] / 32768.0;
+            }
+        }
+    }
+
     fn add_noise(&mut self, block: &mut [f32], snr: f64) {
         let mean_sq =
             block.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / block.len() as f64;
@@ -248,6 +277,8 @@ pub enum PhyChoice {
     Ofdm,
     /// MFSK: the robust baseline.
     Mfsk,
+    /// Pseudo-speech: harmonic M-DPSK that survives ML noise suppression.
+    PseudoSpeech,
 }
 
 impl PhyChoice {
@@ -255,6 +286,7 @@ impl PhyChoice {
         match self {
             PhyChoice::Ofdm => "ofdm",
             PhyChoice::Mfsk => "mfsk",
+            PhyChoice::PseudoSpeech => "pseudo-speech",
         }
     }
 }
@@ -269,6 +301,16 @@ pub fn modem_config(phy: PhyChoice) -> ModemConfig {
         PhyChoice::Mfsk => ModemConfig {
             phy: PhyKind::Mfsk(MfskParams::default()),
             fec: FecParams::default(),
+        },
+        // Pseudo-speech carries ~1 kbps raw, so it uses a short, heavily-coded frame
+        // (~0.9 s) rather than the 416-byte default that would make a 3.3 s frame.
+        PhyChoice::PseudoSpeech => ModemConfig {
+            phy: PhyKind::PseudoSpeech(harmonium_modem::PseudoSpeechParams::default()),
+            fec: FecParams {
+                data_len: 32,
+                ecc_len: 24,
+                codewords: 2,
+            },
         },
     }
 }

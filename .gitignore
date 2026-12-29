@@ -3,3 +3,6 @@
 !tests/data/*.wav
 /out
 /.survey
+
+# nested throwaway workspace build output
+/tools/lab/target

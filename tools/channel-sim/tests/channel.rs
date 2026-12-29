@@ -154,3 +154,57 @@ fn bench_short_ofdm_clean_delivers() {
     );
     assert_eq!(report.packets_corrupt, 0, "no post-FEC errors expected");
 }
+
+/// The denoiser finding, pinned as a regression test: an RNNoise ML denoiser before Opus
+/// destroys the OFDM PHY (it is noise-like, and the denoiser deletes it), while the tonal
+/// MFSK PHY survives (it looks like voiced speech). This is why the Android/mobile port,
+/// where noise suppression cannot be turned off, needs a speech-shaped PHY. Short (10 s)
+/// so it stays a unit-speed test; see docs/android/harmonium-on-android.md §3.
+#[test]
+fn denoiser_kills_ofdm_but_not_mfsk() {
+    let denoise_chan = || ChannelConfig {
+        bitrate: 32_000,
+        denoise: true,
+        ..ChannelConfig::default()
+    };
+
+    let ofdm = run_bench(&BenchConfig {
+        channel: denoise_chan(),
+        phy: PhyChoice::Ofdm,
+        seconds: 10.0,
+        packet_bytes: 88,
+        pps: None,
+        ecc_len: None,
+        ofdm_layout: None,
+    })
+    .unwrap();
+
+    let mfsk = run_bench(&BenchConfig {
+        channel: denoise_chan(),
+        phy: PhyChoice::Mfsk,
+        seconds: 10.0,
+        packet_bytes: 40,
+        pps: None,
+        ecc_len: None,
+        ofdm_layout: None,
+    })
+    .unwrap();
+
+    println!(
+        "through RNNoise+Opus32k: ofdm FER {:.2} ({} delivered), mfsk FER {:.2} ({} delivered)",
+        ofdm.frame_error_rate, ofdm.packets_delivered, mfsk.frame_error_rate, mfsk.packets_delivered
+    );
+    // Sharpest, most stable signal: OFDM gets nothing through, MFSK gets most through.
+    assert!(
+        ofdm.packets_delivered == 0 && ofdm.frame_error_rate > 0.9,
+        "OFDM should be destroyed by the denoiser, got FER {} ({} delivered)",
+        ofdm.frame_error_rate,
+        ofdm.packets_delivered
+    );
+    assert!(
+        mfsk.packets_delivered >= 5 && mfsk.frame_error_rate < 0.5,
+        "MFSK should survive the denoiser, got FER {} ({} delivered)",
+        mfsk.frame_error_rate,
+        mfsk.packets_delivered
+    );
+}

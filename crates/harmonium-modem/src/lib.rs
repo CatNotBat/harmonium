@@ -5,11 +5,13 @@ pub mod fec;
 pub mod framer;
 pub mod mfsk;
 pub mod ofdm;
+pub mod pseudospeech;
 pub mod sync;
 
 pub use fec::{FecParams, FecResult};
 pub use mfsk::MfskParams;
 pub use ofdm::OfdmParams;
+pub use pseudospeech::PseudoSpeechParams;
 
 use std::collections::VecDeque;
 
@@ -31,13 +33,15 @@ pub trait Phy: Send {
     fn frame_len(&self, coded_len: usize) -> usize;
 }
 
-/// The two modulation PHYs.
+/// The modulation PHYs.
 #[derive(Debug, Clone, Copy)]
 pub enum PhyKind {
-    /// OFDM-DQPSK: the high-rate candidate.
+    /// OFDM-DQPSK: the high-rate candidate for a channel with no ML noise suppression.
     Ofdm(OfdmParams),
     /// MFSK: the robust baseline.
     Mfsk(MfskParams),
+    /// Pseudo-speech: harmonic M-DPSK that survives ML noise suppression (Krisp/RNNoise).
+    PseudoSpeech(PseudoSpeechParams),
 }
 
 impl PhyKind {
@@ -45,6 +49,7 @@ impl PhyKind {
         match self {
             PhyKind::Ofdm(p) => Box::new(ofdm::Ofdm::new(*p)),
             PhyKind::Mfsk(p) => Box::new(mfsk::Mfsk::new(*p)),
+            PhyKind::PseudoSpeech(p) => Box::new(pseudospeech::PseudoSpeech::new(*p)),
         }
     }
 }
@@ -283,6 +288,7 @@ mod tests {
         vec![
             PhyKind::Ofdm(OfdmParams::default()),
             PhyKind::Mfsk(MfskParams::default()),
+            PhyKind::PseudoSpeech(PseudoSpeechParams::default()),
         ]
     }
 

@@ -48,6 +48,9 @@ struct ChannelArgs {
     /// Linear gain applied before encode (Discord volume).
     #[arg(long, default_value_t = 1.0)]
     gain: f32,
+    /// Run an RNNoise ML denoiser before Opus (models Krisp / mobile noise suppression).
+    #[arg(long, default_value_t = false)]
+    denoise: bool,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -75,6 +78,7 @@ impl From<&ChannelArgs> for ChannelConfig {
             seed: a.seed,
             noise_db: a.noise_db,
             gain: a.gain,
+            denoise: a.denoise,
         }
     }
 }
@@ -93,6 +97,7 @@ struct WavArgs {
 enum PhyArg {
     Ofdm,
     Mfsk,
+    PseudoSpeech,
 }
 
 impl From<PhyArg> for PhyChoice {
@@ -100,6 +105,7 @@ impl From<PhyArg> for PhyChoice {
         match p {
             PhyArg::Ofdm => PhyChoice::Ofdm,
             PhyArg::Mfsk => PhyChoice::Mfsk,
+            PhyArg::PseudoSpeech => PhyChoice::PseudoSpeech,
         }
     }
 }

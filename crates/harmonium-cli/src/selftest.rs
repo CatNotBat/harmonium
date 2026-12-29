@@ -464,6 +464,7 @@ fn channel_cfg(loss: f64, burst: f64, seed: u64) -> ChannelConfig {
         seed,
         noise_db: None,
         gain: 1.0,
+        denoise: false,
     }
 }
 
